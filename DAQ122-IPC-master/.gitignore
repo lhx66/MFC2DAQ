@@ -1,0 +1,17 @@
+/example/CS_Demo/packages/*
+/example/CS_Demo/packages/ScottPlot.4.1.67/
+/example/CS_Demo/packages/ScottPlot.WinForms.4.1.67/
+/example/CS_Demo/packages/System.Drawing.Common.4.7.2/
+/example/CS_Demo/packages/System.Numerics.Vectors.4.5.0/
+/example/CS_Demo/packages/System.Runtime.InteropServices.RuntimeInformation.4.3.0/
+/example/CS_Demo/packages/System.ValueTuple.4.5.0/
+example/CPP_QT_Demo/DAQ_CMake_Demo/.vs
+example/CPP_QT_Demo/DAQ_CMake_Demo/out
+example/CPP_QT_Demo/DAQ_QMake_Demo/.vs
+example/CPP_QT_Demo/DAQ_QMake_Demo/build
+example/CPP_QT_Demo/DAQ_QMake_Demo/DAQDemo.pro.user
+example/CPP_QT_Demo/DAQ_CMake_Demo/CMakeSettings.json
+example/CS_Demo/.vs/CS_Demo/
+example/CS_Demo/.vs/CS_Demo/v16
+example/CS_Demo/bin
+example/CS_Demo/obj
