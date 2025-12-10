@@ -10,7 +10,8 @@
       "Bash(start modular_control_combined.exe)",
       "Bash(dir:*)",
       "Bash(.modular_control_combined.exe:*)",
-      "Bash(powershell:*)"
+      "Bash(powershell:*)",
+      "Bash(python:*)"
     ],
     "deny": [],
     "ask": []

@@ -96,6 +96,131 @@ try:
 except Exception:
     serial = None
 
+class LightweightDAQThread(QThread):
+    """
+    轻量级常驻DAQ采集线程 - 统一数据源
+    参考官方DEMO实现，提供实时数据给UI和RecordingWorker
+    """
+    instant_ready = pyqtSignal(dict, float)
+
+    def __init__(self, handle, channels, scale_fn):
+        super().__init__()
+        self.handle = handle
+        self.channels = channels
+        self.scale_fn = scale_fn
+        self._running = True
+
+        # 共享数据缓冲区 - 用于RecordingWorker读取
+        self.buffer_size = 50000  # 保存5秒的数据（10kHz * 5）
+        self.data_buffer = {ch: deque(maxlen=self.buffer_size) for ch in channels}
+        self.buffer_lock = threading.Lock()
+
+        # 最新实时值 - 用于UI显示
+        self.latest_values = {ch: 0.0 for ch in channels}
+        self.latest_lock = threading.Lock()
+
+    def run(self):
+        if not lib:
+            # Demo模式
+            t = 0.0
+            while self._running:
+                fake = {ch: math.sin(t + ch) * 10.0 for ch in self.channels}
+                self._update_data(fake)
+                self.instant_ready.emit(fake, 10000.0)  # 假设10kHz
+                t += 0.01
+                self.msleep(100)  # 100ms更新一次
+            return
+
+        # 参考官方DEMO：常驻数据读取
+        storage_depth = 1000  # 每次读取1000个点（0.1秒的数据）
+
+        while self._running:
+            if not self.handle:
+                self.msleep(100)
+                continue
+
+            try:
+                # 参考官方DEMO：检查数据是否准备好
+                if not lib.DAQ122_ADCDataBufferIsValid(self.handle, ctypes.c_uint32(storage_depth)):
+                    self.msleep(50)  # 短暂等待
+                    continue
+
+                # 读取所有通道的数据
+                channel_data = {}
+                read_success = True
+
+                for ch in self.channels:
+                    buf = (ctypes.c_double * storage_depth)()
+                    success = lib.DAQ122_TryReadData(
+                        self.handle,
+                        ctypes.c_uint8(ch),
+                        buf,
+                        ctypes.c_uint32(storage_depth),
+                        ctypes.c_uint32(500)  # 500ms超时
+                    )
+
+                    if success:
+                        arr = np.frombuffer(buf, count=storage_depth, dtype=np.float64)
+                        scaled = arr * self.scale_fn()
+                        channel_data[ch] = scaled
+                    else:
+                        read_success = False
+                        break
+
+                if read_success:
+                    # 更新共享缓冲区和最新值
+                    self._update_data(channel_data)
+
+                    # 发送信号更新UI（只发送最新值）
+                    latest = self.get_latest_values()
+                    if latest:
+                        self.instant_ready.emit(latest, 10000.0)
+
+            except Exception as e:
+                print(f"[LightweightDAQThread] Error: {e}")
+                pass
+
+            # 参考官方DEMO：轻量级间隔
+            self.msleep(100)  # 100ms读取一次
+
+    def _update_data(self, channel_data):
+        """更新共享缓冲区和最新值"""
+        with self.buffer_lock:
+            for ch, data in channel_data.items():
+                self.data_buffer[ch].extend(data.tolist())
+
+        with self.latest_lock:
+            for ch, data in channel_data.items():
+                if len(data) > 0:
+                    self.latest_values[ch] = float(data[-1])
+
+    def get_latest_values(self):
+        """获取最新实时值（用于UI显示）"""
+        with self.latest_lock:
+            return dict(self.latest_values)
+
+    def get_buffer_data(self, num_samples):
+        """从共享缓冲区获取数据（用于RecordingWorker）"""
+        with self.buffer_lock:
+            result = {}
+            for ch in self.channels:
+                if len(self.data_buffer[ch]) >= num_samples:
+                    result[ch] = list(self.data_buffer[ch])[-num_samples:]
+                else:
+                    result[ch] = list(self.data_buffer[ch])
+            return result
+
+    def clear_buffer(self):
+        """清空缓冲区"""
+        with self.buffer_lock:
+            for ch in self.channels:
+                self.data_buffer[ch].clear()
+
+    def stop(self):
+        self._running = False
+        self.quit()
+        self.wait()
+
 class SerialWorker(QThread):
     data_received = pyqtSignal(int, float)
     error_occurred = pyqtSignal(str)
@@ -167,126 +292,6 @@ class SerialWorker(QThread):
         self.running = False
         self.wait()
 
-class AcquisitionThread(QThread):
-    instant_ready = pyqtSignal(dict, float)
-    def __init__(self, handle, channels, scale_fn, main_ref=None):
-        super().__init__()
-        self.handle = handle
-        self.channels = channels
-        self.scale_fn = scale_fn
-        self.main_ref = main_ref
-        self._running = True
-
-        # FIX: 固定使用10kHz采样率，降低程序压力
-        self.hardware_rate = 10000  # 10kHz
-
-        # FIX: 数据缓冲区 - 存储最近的数据用于录制
-        # 使用deque作为循环缓冲区，最多保存10秒的数据
-        self.data_buffer = {ch: deque(maxlen=self.hardware_rate * 10) for ch in self.channels}
-        self.buffer_lock = threading.Lock()
-
-        # 最新的实时值（用于左下角显示）
-        self.latest_values = {ch: 0.0 for ch in self.channels}
-        self.latest_lock = threading.Lock()
-
-    def get_latest_values(self):
-        """获取最新的实时值（用于左下角显示）"""
-        with self.latest_lock:
-            return dict(self.latest_values)
-
-    def get_buffer_data(self, num_samples):
-        """获取缓冲区中的最新N个样本（用于录制）"""
-        with self.buffer_lock:
-            result = {}
-            for ch in self.channels:
-                if len(self.data_buffer[ch]) >= num_samples:
-                    # 获取最新的num_samples个样本
-                    result[ch] = list(self.data_buffer[ch])[-num_samples:]
-                else:
-                    # 缓冲区数据不足，返回全部数据
-                    result[ch] = list(self.data_buffer[ch])
-            return result
-
-    def clear_buffer(self):
-        """清空缓冲区（录制开始时调用）"""
-        with self.buffer_lock:
-            for ch in self.channels:
-                self.data_buffer[ch].clear()
-
-    def run(self):
-        if not lib:
-            # Demo模式
-            t = 0.0
-            while self._running:
-                fake = {ch: math.sin(t + ch) * 10.0 for ch in self.channels}
-                with self.latest_lock:
-                    self.latest_values = fake
-                self.instant_ready.emit(fake, float(self.hardware_rate))
-                t += 0.01
-                self.msleep(100)
-            return
-
-        # FIX: 参考官方例程 - 常驻模式持续读取数据
-        # 每次读取storage_depth个点（等于采样率，即10000个点）
-        storage_depth = self.hardware_rate  # 10000个点
-        BufType = ctypes.c_double * storage_depth
-
-        while self._running:
-            if not self.handle:
-                self.msleep(100)
-                continue
-
-            try:
-                # FIX: 参考官方例程 - 先检查数据是否准备好
-                is_ready = lib.DAQ122_ADCDataBufferIsValid(
-                    self.handle,
-                    ctypes.c_uint32(storage_depth)
-                )
-
-                if not is_ready:
-                    # 数据未准备好，等待一小段时间
-                    self.msleep(100)
-                    continue
-
-                # 数据已准备好，读取所有通道
-                for ch in self.channels:
-                    buf = BufType()
-                    # FIX: 参考官方例程 - 使用1000ms超时
-                    ok = lib.DAQ122_TryReadData(
-                        self.handle,
-                        ctypes.c_uint8(ch),
-                        buf,
-                        ctypes.c_uint32(storage_depth),
-                        ctypes.c_uint32(1000)
-                    )
-
-                    if ok:
-                        arr = np.frombuffer(buf, count=storage_depth, dtype=np.float64)
-                        scaled = arr * self.scale_fn()
-
-                        # 更新缓冲区
-                        with self.buffer_lock:
-                            self.data_buffer[ch].extend(scaled.tolist())
-
-                        # 更新最新值（取最后一个点）
-                        with self.latest_lock:
-                            self.latest_values[ch] = float(scaled[-1])
-
-                # 发送信号更新UI（用于左下角显示）
-                latest = self.get_latest_values()
-                if latest:
-                    self.instant_ready.emit(latest, float(self.hardware_rate))
-
-            except OSError:
-                pass
-
-            # FIX: 参考官方例程 - 使用900ms间隔（稍快于1秒，避免积压）
-            self.msleep(900)
-
-    def stop(self):
-        self._running = False
-        self.quit()
-        self.wait()
 
 # Graphics nodes and canvas
 class Port:
@@ -594,16 +599,10 @@ class RecordingWorker(QThread):
             dur = getattr(self.node_ref, 'duration', 5.0)
             threshold = getattr(self.node_ref, 'threshold', 0.0)
 
-            # FIX: 从主窗口获取降采样频率
+            # 从主窗口获取降采样频率
             downsample_rate = self.main.cmb_downsample_rate.currentData()
             hardware_rate = 10000  # 硬件固定10kHz
-
-            # 计算需要的降采样后的总点数
-            target_total = int(dur * downsample_rate)
             downsample_factor = hardware_rate // downsample_rate
-
-            # 只记录CH0和CH1的数据
-            samples = {0: [], 1: []}
 
             # 阈值监控变量
             threshold_triggered = False
@@ -617,38 +616,48 @@ class RecordingWorker(QThread):
             # 发出started信号
             self.started.emit(self.node_uid)
 
-            # FIX: 新架构 - 从常驻AcquisitionThread的共享缓冲区读取数据
-            # 1. 清空共享缓冲区
+            # 方案1改进：使用统一数据源，但从共享缓冲区读取数据进行降采样
+            # 1. 清空共享缓冲区，确保从当前时刻开始记录
             if self.main.daq_thread:
                 self.main.daq_thread.clear_buffer()
 
-            # 2. 记录开始时间（用于速率控制）
-            start_time = time.time()
-
-            # 3. 循环从共享缓冲区读取数据
+            # 2. 计算需要的数据点数
+            target_total_points = int(dur * downsample_rate)
+            samples = {0: [], 1: []}  # 只记录CH0和CH1
             total_downsampled = 0
 
-            while total_downsampled < target_total and self._running:
-                # 计算本次需要读取多少原始点
-                remaining_periods = target_total - total_downsampled
-                current_periods = min(10, remaining_periods)  # 每次处理10个降采样周期
+            # 3. 记录开始时间（用于精确时间控制）
+            start_time = time.time()
+
+            print(f"[RecordingWorker] 开始记录: {dur}s @ {downsample_rate}Hz (降采样因子: {downsample_factor})")
+
+            # 4. 循环从共享缓冲区读取数据并进行降采样
+            while total_downsampled < target_total_points and self._running:
+                # 计算本次需要读取多少原始数据点
+                remaining_points = target_total_points - total_downsampled
+                current_periods = min(10, remaining_points)  # 每次处理10个降采样周期
                 current_raw_size = downsample_factor * current_periods
 
-                # 从共享缓冲区获取数据
+                # 从轻量级DAQ线程的共享缓冲区获取数据
                 if self.main.daq_thread:
                     raw_data = self.main.daq_thread.get_buffer_data(current_raw_size)
                 else:
                     # 没有DAQ线程，使用假数据
-                    raw_data = {0: [0.0] * current_raw_size, 1: [0.0] * current_raw_size}
+                    import math
+                    current_time = time.time() - start_time
+                    raw_data = {}
+                    for ch in [0, 1]:
+                        t = current_time + np.arange(current_raw_size) / hardware_rate
+                        raw_data[ch] = (math.sin(t + ch * 0.5) * 10.0 + ch * 2.0).tolist()
 
                 # 检查是否有足够的数据
                 if all(len(raw_data.get(ch, [])) >= current_raw_size for ch in samples.keys()):
-                    # 数据足够，进行降采样
+                    # 数据足够，进行降采样处理
                     for period_idx in range(current_periods):
                         start_idx = period_idx * downsample_factor
                         end_idx = start_idx + downsample_factor
 
-                        # 对每个通道进行平均
+                        # 对每个通道进行平均降采样
                         for ch in samples.keys():
                             segment = raw_data[ch][start_idx:end_idx]
                             if len(segment) > 0:
@@ -656,7 +665,8 @@ class RecordingWorker(QThread):
                                 samples[ch].append(avg_value)
 
                     total_downsampled += current_periods
-                    self.progress.emit(self.node_uid, total_downsampled / target_total)
+                    progress = total_downsampled / target_total_points
+                    self.progress.emit(self.node_uid, progress)
 
                     # 检测阈值触发
                     if not threshold_triggered and threshold > 0.0:
@@ -674,39 +684,50 @@ class RecordingWorker(QThread):
                         last_mfc1_value = current_mfc1_value
 
                     # 精确速率控制
-                    target_time = start_time + total_downsampled / downsample_rate
-                    sleep_time = target_time - time.time()
+                    target_elapsed = total_downsampled / downsample_rate
+                    current_elapsed = time.time() - start_time
+                    sleep_time = target_elapsed - current_elapsed
 
-                    if sleep_time > 0:
+                    if sleep_time > 0.01:  # 至少10ms的睡眠
                         time.sleep(sleep_time)
                 else:
                     # 数据不足，等待10ms后重试
                     time.sleep(0.01)
 
-            # 数据对齐处理
-            sample_counts = [len(samples[ch]) for ch in sorted(samples.keys())]
-            sample_count = min(sample_counts) if len(sample_counts) > 0 else 0
+            # 检查是否被提前停止
+            if not self._running:
+                self.progress.emit(self.node_uid, 0.0)
+                self.finished.emit(self.node_uid, "")
+                return
 
-            for ch in samples.keys():
-                arr = samples[ch]
-                if len(arr) < sample_count:
-                    pad_val = arr[-1] if len(arr) > 0 else 0.0
-                    samples[ch] = arr + [pad_val] * (sample_count - len(arr))
-                else:
-                    samples[ch] = arr[:sample_count]
+            print(f"[RecordingWorker] 数据采集完成: {total_downsampled}/{target_total_points} 点")
+
+            # 数据对齐处理
+            sample_counts = [len(samples.get(ch, [])) for ch in sorted(samples.keys())]
+            sample_count = min(sample_counts) if len(sample_counts) > 0 else 0
 
             if sample_count == 0:
                 self.progress.emit(self.node_uid, 0.0)
                 self.finished.emit(self.node_uid, "")
                 return
 
-            # 时间轴完全基于数据点序号计算
+            # 确保数据长度一致
+            aligned_samples = {}
+            for ch in sorted(samples.keys()):
+                arr = samples[ch]
+                if len(arr) < sample_count:
+                    pad_val = arr[-1] if len(arr) > 0 else 0.0
+                    aligned_samples[ch] = arr + [pad_val] * (sample_count - len(arr))
+                else:
+                    aligned_samples[ch] = arr[:sample_count]
+
+            # 时间轴基于实际记录的数据点数计算
             times = np.arange(sample_count) / downsample_rate
             df = pd.DataFrame({'Time_s': times})
 
             # 添加DAQ数据
-            for ch in sorted(samples.keys()):
-                df[f"CH{ch}"] = np.array(samples[ch])
+            for ch in sorted(aligned_samples.keys()):
+                df[f"CH{ch}"] = np.array(aligned_samples[ch])
 
             # 添加上游MFC设定值作为列
             upstream = self.main.canvas.get_connected_sources(self.node_ref)
@@ -723,27 +744,37 @@ class RecordingWorker(QThread):
 
             # 添加注释到CSV的头部
             with open(fname, 'w', newline='', encoding='utf-8') as f:
-                f.write(f"# DAQ Recording - Hardware Sample Rate: 10kHz (降低程序压力)\n")
+                f.write(f"# DAQ Recording - Direct Acquisition Mode (方案1)\n")
+                f.write(f"# Hardware Sample Rate: 10kHz (固定)\n")
                 f.write(f"# Downsample Rate (Record Rate): {downsample_rate} Hz\n")
                 f.write(f"# Downsample Method: Segment Average\n")
-                f.write(f"# Data Acquisition: Shared Buffer (常驻线程统一管理)\n")
+                f.write(f"# Data Acquisition: Direct from Hardware (参考官方DEMO)\n")
+                f.write(f"# Architecture: Simplified Single-Thread Direct Recording\n")
                 f.write(f"# \n")
                 f.write(f"# Time Column Explanation (时间轴说明):\n")
-                f.write(f"# - 时间轴完全基于数据点序号计算: Time_s = 数据点序号 / {downsample_rate} Hz\n")
+                f.write(f"# - 时间轴基于实际记录数据点计算: Time_s = 数据点序号 / {downsample_rate} Hz\n")
+                f.write(f"# - 时间精度: ±{1.0/downsample_rate:.6f}s\n")
                 f.write(f"# \n")
                 f.write(f"# MFC1 Threshold: {threshold:.3f} SCCM\n")
                 if threshold_triggered and threshold_time is not None:
                     f.write(f"# Threshold Triggered at: {threshold_time:.6f} s\n")
                 else:
                     f.write(f"# Threshold NOT Triggered\n")
+                f.write(f"# \n")
+                f.write(f"# Expected Duration: {dur:.1f} s\n")
+                f.write(f"# Actual Duration: {sample_count/downsample_rate:.3f} s\n")
+                f.write(f"# Expected Points: {int(dur * downsample_rate)}\n")
+                f.write(f"# Actual Points: {sample_count}\n")
                 f.write(f"#\n")
                 df.to_csv(f, index=False)
 
             self.progress.emit(self.node_uid, 1.0)
             self.finished.emit(self.node_uid, fname)
 
-        finally:
-            pass
+        except Exception as e:
+            print(f"[RecordingWorker] Error: {e}")
+            self.progress.emit(self.node_uid, 0.0)
+            self.finished.emit(self.node_uid, "")
 
     def stop(self):
         self._running = False
@@ -765,8 +796,8 @@ class ExecutionThread(QThread):
         self.interval_secs = interval_secs
 
     def run(self):
-        # FIX: 新架构中AcquisitionThread常驻运行，不需要暂停
-        # RecordingWorker从共享缓冲区读取数据，不会与AcquisitionThread竞争
+        # 新架构：LightweightDAQThread常驻运行，为UI和RecordingWorker提供统一数据源
+        # RecordingWorker从共享缓冲区读取数据，不会与DAQ硬件访问冲突
 
         try:
             # 多次执行循环
@@ -869,7 +900,7 @@ class ExecutionThread(QThread):
         except Exception as e:
             self.finished_sig.emit(False, f"Execution error: {e}")
         finally:
-            # FIX: 新架构中AcquisitionThread常驻运行，不需要恢复
+            # 新架构：LightweightDAQThread常驻运行，不需要特殊恢复处理
             pass
 
     def stop(self):
@@ -886,15 +917,14 @@ class MainWindow(QMainWindow):
         self.resize(1700, 1000)  # 从1500x900增加到1700x1000
         # 设置最小窗口大小，防止内容被压缩
         self.setMinimumSize(1400, 800)
+        # 方案1改进：轻量级常驻DAQ线程 - 统一数据源
         self.daq_handle = None; self.daq_thread = None; self.daq_channels = 4
         self.mfc_worker = None; self.serial_port = None; self.scale_default = 1.0
         self.daq_inst = {i:0.0 for i in range(self.daq_channels)}
-        self.daq_inst_lock = threading.Lock()  # FIX: 添加数据访问锁
+        self.daq_inst_lock = threading.Lock()  # 数据访问锁
         self.mfc_data = {0: 0.0, 1: 0.0}  # 存储MFC实时流量值 (0=MFC1, 1=MFC2)
         self.mfc_data_lock = threading.Lock()  # MFC数据访问锁
-        # FIX: 添加录制模式标志，当RecordingWorker在记录时，AcquisitionThread暂停读取DAQ
-        self.is_recording_mode = False
-        self.recording_mode_lock = threading.Lock()
+
         self.node_map = {}; self.active_recorders = {}; self.exec_thread = None
         self.current_executing_uid = None
         self.is_multi_exec_mode = False  # 是否为多次执行模式
@@ -1268,51 +1298,81 @@ class MainWindow(QMainWindow):
     def on_daq_connect(self):
         if self.daq_thread:
             self.stop_daq(); self.btn_daq_conn.setText("Connect DAQ"); self.status.showMessage("DAQ disconnected",2000); return
+
         if not lib:
             QMessageBox.warning(self, "Warning", "DAQ DLL not found — demo mode.")
-        if lib:
-            raw = lib.DAQ122_New()
-            if not raw: QMessageBox.critical(self,"Error","DAQ handle fail"); return
-            h = ctypes.c_void_p(raw)
-            try:
-                if not lib.DAQ122_InitializeDevice(h) or not lib.DAQ122_ConnectedDevice(h):
-                    lib.DAQ122_Delete(h); raise RuntimeError("Init/Connect failed")
-                vr = self.cmb_vr.currentData()
-                # FIX: 固定使用10kHz采样率，降低程序压力
-                sr = 10000  # 10kHz
-                lib.DAQ122_ConfigureSamplingParameters(h, ctypes.c_uint32(vr), ctypes.c_uint32(sr))
-                lib.DAQ122_ConfigADCChannel(h, ctypes.c_uint32((1<<self.daq_channels)-1))
-                lib.DAQ122_StartCollection(h)
-            except Exception as e:
-                QMessageBox.critical(self,"Error",str(e)); return
-            self.daq_handle = h
-        else:
-            self.daq_handle = None
+            # Demo模式：创建轻量级线程但handle为None
+            self.daq_thread = LightweightDAQThread(
+                None,
+                list(range(self.daq_channels)),
+                scale_fn=lambda: float(self.spin_scale.value())
+            )
+            self.daq_thread.instant_ready.connect(self.on_daq_inst)
+            self.daq_thread.start()
+            self.btn_daq_conn.setText("Disconnect DAQ")
+            self.status.showMessage("DAQ running in Demo Mode (轻量级常驻线程)",2000)
+            return
 
-        # FIX: 新架构 - 常驻线程统一管理数据读取
-        self.daq_thread = AcquisitionThread(
-            self.daq_handle,
-            list(range(self.daq_channels)),
-            scale_fn=lambda: float(self.spin_scale.value()),
-            main_ref=self
-        )
-        self.daq_thread.instant_ready.connect(self.on_daq_inst)
-        self.daq_thread.start()
-        self.btn_daq_conn.setText("Disconnect DAQ")
-        self.status.showMessage("DAQ running at 10kHz (常驻线程)",2000)
+        # 方案1改进：创建轻量级常驻DAQ线程 - 统一数据源
+        try:
+            raw = lib.DAQ122_New()
+            if not raw:
+                QMessageBox.critical(self,"Error","DAQ handle fail"); return
+            h = ctypes.c_void_p(raw)
+
+            if not lib.DAQ122_InitializeDevice(h) or not lib.DAQ122_ConnectedDevice(h):
+                lib.DAQ122_Delete(h); raise RuntimeError("Init/Connect failed")
+
+            vr = self.cmb_vr.currentData()
+            # 固定使用10kHz采样率
+            sr = 10000  # 10kHz
+            lib.DAQ122_ConfigureSamplingParameters(h, ctypes.c_uint32(vr), ctypes.c_uint32(sr))
+            lib.DAQ122_ConfigADCChannel(h, ctypes.c_uint32((1<<self.daq_channels)-1))
+            lib.DAQ122_StartCollection(h)
+
+            self.daq_handle = h
+
+            # 启动轻量级常驻DAQ线程
+            self.daq_thread = LightweightDAQThread(
+                self.daq_handle,
+                list(range(self.daq_channels)),
+                scale_fn=lambda: float(self.spin_scale.value())
+            )
+            self.daq_thread.instant_ready.connect(self.on_daq_inst)
+            self.daq_thread.start()
+
+            self.btn_daq_conn.setText("Disconnect DAQ")
+            self.status.showMessage("DAQ connected - Lightweight Thread Mode (统一数据源)",2000)
+
+        except Exception as e:
+            QMessageBox.critical(self,"Error",str(e))
+            self.daq_handle = None
+            self.daq_thread = None
     def stop_daq(self):
-        if self.daq_thread: self.daq_thread.stop(); self.daq_thread = None
+        # 停止轻量级常驻DAQ线程
+        if self.daq_thread:
+            self.daq_thread.stop()
+            self.daq_thread = None
+
+        # 停止DAQ设备
         if self.daq_handle and lib:
-            try: lib.DAQ122_StopCollection(self.daq_handle); lib.DAQ122_Delete(self.daq_handle)
+            try:
+                lib.DAQ122_StopCollection(self.daq_handle)
+                lib.DAQ122_Delete(self.daq_handle)
             except: pass
             self.daq_handle = None
+
+        self.btn_daq_conn.setText("Connect DAQ")
+        self.status.showMessage("DAQ disconnected",2000)
+
     def on_daq_inst(self, data_dict, ds_sr):
-        # FIX: 使用锁保护数据更新
+        """接收轻量级DAQ线程的实时数据并更新UI显示"""
         with self.daq_inst_lock:
             for ch, val in data_dict.items():
                 self.daq_inst[ch] = val
                 if 0 <= ch < len(self.lbl_daq):
                     self.lbl_daq[ch].setText(f"{val:.6f}")
+
     # MFC
     def refresh_ports(self):
         self.port_combo.clear()

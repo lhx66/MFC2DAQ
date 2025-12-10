@@ -5,8 +5,22 @@ a = Analysis(
     ['modular_control_combined.py'],
     pathex=[],
     binaries=[],
-    datas=[('libdaq-2.0.0.dll', '.')],
-    hiddenimports=['numpy', 'pandas', 'serial', 'serial.tools.list_ports'],
+    datas=[
+        ('libdaq-2.0.0.dll', '.'),
+        ('Lockzhiner_DAQ122_CPP_Api_CN.md', '.')
+    ],
+    hiddenimports=[
+        'numpy',
+        'pandas',
+        'serial',
+        'serial.tools.list_ports',
+        'PyQt5',
+        'PyQt5.QtCore',
+        'PyQt5.QtWidgets',
+        'PyQt5.QtGui',
+        'ctypes',
+        'threading'
+    ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
